@@ -1,8 +1,12 @@
 ################################################################################
 # COHERENT MULTI-POPULATION LEE-CARTER (Li & Lee–type)
 #
-# Provides a single exported function `forecast_kappa2_coherent()` used by
-# `Final.R` to produce coherent forecasts of regional kappa2 (Li & Lee style).
+# Provides `forecast_kappa2_coherent()` used by `Final.R` to produce coherent
+# forecasts of regional kappa2 (Li & Lee style), plus `simulate_u_correlated()`
+# for drawing bootstrap paths of the regional deviations u_{t,r} that are
+# correlated across regions (rather than independent AR(1) noise per region),
+# reflecting that regional mortality shocks (e.g. shared climate extremes)
+# are typically spatially correlated.
 ################################################################################
 
 #' Forecast kappa2 using the coherent Li & Lee decomposition.
@@ -23,6 +27,12 @@
 #'   - drift:           drift of the common national factor
 #'   - arima_fr:        fitted ARIMA object for the common factor
 #'   - ar_fits:         list of AR(1) fits per region
+#'   - u_cov_matrix:    (n_regions x n_regions) covariance of AR(1) innovations
+#'                       across regions, estimated from the regional residuals
+#'   - u_cor_matrix:    corresponding cross-regional correlation matrix
+#'   - u_chol:          upper-triangular Cholesky factor of u_cov_matrix, i.e.
+#'                       t(u_chol) %*% u_chol == u_cov_matrix, for drawing
+#'                       correlated innovations as z %*% u_chol with z ~ N(0, I)
 forecast_kappa2_coherent <- function(
     kappa2_matrix,
     n_ahead,
@@ -142,6 +152,46 @@ forecast_kappa2_coherent <- function(
         )
     }
 
+    # === Step 4b: Cross-regional correlation of AR(1) innovations ===
+    # Regions can share common climate/health shocks, so the residuals of the
+    # per-region AR(1) fits are pooled by year and their covariance is used
+    # to draw *correlated* innovations in the bootstrap (Li & Lee style),
+    # instead of treating u_{t,r} as independent across regions.
+    residual_matrix <- matrix(NA_real_, nrow = nrow(u_matrix), ncol = R)
+    colnames(residual_matrix) <- region_names
+    for (r in seq_len(R)) {
+        if (!is.null(ar_fits[[r]])) {
+            res_r <- as.numeric(stats::residuals(ar_fits[[r]]))
+            residual_matrix[seq_along(res_r), r] <- res_r
+        } else {
+            residual_matrix[, r] <- u_matrix[, r] -
+                mean(u_matrix[, r], na.rm = TRUE)
+        }
+    }
+
+    u_cov_matrix <- stats::cov(residual_matrix, use = "pairwise.complete.obs")
+    # Fall back to a diagonal matrix if pairwise covariance couldn't be
+    # estimated (e.g. too few overlapping observations).
+    if (any(!is.finite(u_cov_matrix))) {
+        fallback_var <- apply(residual_matrix, 2, stats::var, na.rm = TRUE)
+        fallback_var[!is.finite(fallback_var) | fallback_var <= 0] <- 1e-4
+        u_cov_matrix <- diag(fallback_var, nrow = R)
+    }
+    dimnames(u_cov_matrix) <- list(region_names, region_names)
+
+    u_cov_matrix <- .nearest_pd_matrix(u_cov_matrix)
+    u_cor_matrix <- stats::cov2cor(u_cov_matrix)
+    u_chol <- chol(u_cov_matrix)
+
+    if (verbose) {
+        off_diag_cor <- u_cor_matrix[upper.tri(u_cor_matrix)]
+        cat(
+            "  Coherent LC: regional innovation correlation range =",
+            sprintf("[%.3f, %.3f]", min(off_diag_cor), max(off_diag_cor)),
+            "\n"
+        )
+    }
+
     # === Step 5: Forecast regional deviations ===
     u_forecast <- matrix(NA, nrow = n_ahead, ncol = R)
     colnames(u_forecast) <- region_names
@@ -187,6 +237,61 @@ forecast_kappa2_coherent <- function(
         phi = phi,
         drift = drift,
         arima_fr = arima_fr,
-        ar_fits = ar_fits
+        ar_fits = ar_fits,
+        u_cov_matrix = u_cov_matrix,
+        u_cor_matrix = u_cor_matrix,
+        u_chol = u_chol
     )
+}
+
+#' Project a symmetric matrix onto the nearest positive-definite matrix.
+#'
+#' Empirical covariance matrices estimated from short/pairwise-incomplete
+#' residual series can be non-positive-definite. This clips negative
+#' eigenvalues to a small positive floor so `chol()` succeeds downstream.
+#'
+#' @param mat     Symmetric numeric matrix.
+#' @param epsilon Minimum eigenvalue floor.
+#' @return A positive-definite matrix of the same dimension.
+.nearest_pd_matrix <- function(mat, epsilon = 1e-8) {
+    mat <- (mat + t(mat)) / 2
+    eig <- eigen(mat, symmetric = TRUE)
+    vals <- pmax(eig$values, epsilon)
+    mat_pd <- eig$vectors %*% diag(vals, nrow = length(vals)) %*% t(eig$vectors)
+    mat_pd <- (mat_pd + t(mat_pd)) / 2
+    dimnames(mat_pd) <- dimnames(mat)
+    mat_pd
+}
+
+#' Simulate correlated regional AR(1) deviation paths (Li & Lee style).
+#'
+#' Draws bootstrap paths of the regional deviations u_{t,r} that share a
+#' single AR(1) coefficient per region but whose innovations are correlated
+#' across regions (using the Cholesky factor of the fitted cross-regional
+#' innovation covariance), rather than independent per-region white noise.
+#'
+#' @param u_last  Numeric vector (n_regions) of last fitted deviations.
+#' @param phi     Named numeric vector (n_regions) of AR(1) coefficients,
+#'                as returned by `forecast_kappa2_coherent()$phi`.
+#' @param u_chol  Upper-triangular Cholesky factor of the innovation
+#'                covariance matrix, as returned by
+#'                `forecast_kappa2_coherent()$u_chol`.
+#' @param n_ahead Number of years to simulate ahead.
+#' @param n_sims  Number of bootstrap paths to draw.
+#' @return Array (n_sims x n_ahead x n_regions) of simulated deviations.
+simulate_u_correlated <- function(u_last, phi, u_chol, n_ahead, n_sims) {
+    R <- length(u_last)
+    stopifnot(length(phi) == R, nrow(u_chol) == R, ncol(u_chol) == R)
+
+    u_arr <- array(NA_real_, dim = c(n_sims, n_ahead, R))
+    for (b in seq_len(n_sims)) {
+        prev_u <- u_last
+        for (s in seq_len(n_ahead)) {
+            eps <- as.numeric(matrix(stats::rnorm(R), nrow = 1) %*% u_chol)
+            cur_u <- phi * prev_u + eps
+            u_arr[b, s, ] <- cur_u
+            prev_u <- cur_u
+        }
+    }
+    u_arr
 }

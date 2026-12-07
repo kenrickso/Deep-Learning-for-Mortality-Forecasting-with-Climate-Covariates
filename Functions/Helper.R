@@ -657,27 +657,6 @@ select_model_inputs <- function(model, candidate_inputs) {
     unname(selected_inputs)
 }
 
-make_peak_aware_sample_weights <- function(
-    target_weeks,
-    observed_residuals,
-    recency_strength = 0.04,
-    peak_strength = 2.0,
-    peak_quantile = 0.90
-) {
-    w <- make_recency_sample_weights(target_weeks, strength = recency_strength)
-
-    abs_res <- abs(observed_residuals)
-    abs_res[!is.finite(abs_res)] <- 0
-    threshold <- quantile(abs_res, peak_quantile, na.rm = TRUE)
-
-    excess <- pmax(abs_res - threshold, 0) /
-        (max(abs_res, na.rm = TRUE) - threshold + 1e-8)
-    peak_multiplier <- 1.0 + (peak_strength - 1.0) * excess
-
-    w <- w * peak_multiplier
-    w / mean(w)
-}
-
 
 broadcast_region_residuals_to_baseline <- function(
     region_residuals_wide,
